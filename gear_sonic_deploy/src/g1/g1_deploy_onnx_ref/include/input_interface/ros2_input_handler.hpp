@@ -65,6 +65,8 @@
 #include <vector>
 #include <variant>
 #include <cstdlib>
+#include <cmath>
+#include <string>
 
 #include <termios.h>
 #include <fcntl.h>
@@ -73,6 +75,7 @@
 #include <msgpack.hpp>
 
 #include "input_interface.hpp"
+#include "ros2_stamped_yaw_adapter.hpp"
 #include "../math_utils.hpp"
 #include "../policy_parameters.hpp"  // For isaaclab_to_mujoco and default_angles
 
@@ -187,6 +190,12 @@ public:
         // 0, matching the keyboard/gamepad planner path.
         has_vr_3point_control_ = false;
         use_ik_mode_ = use_ik_mode;
+        const char* yaw_mode = std::getenv("LXZ_SONIC_ROS2_STAMPED_YAW");
+        stamped_ros_yaw_enabled_ = yaw_mode != nullptr && std::string(yaw_mode) == "1";
+        if (stamped_ros_yaw_enabled_) {
+            std::cout << "[ROS2] Stamped ROS yaw adapter enabled for navigation commands"
+                      << std::endl;
+        }
     }
 
     // Destructor
@@ -266,6 +275,7 @@ public:
         // Check for safety reset trigger from manager
         if (CheckAndClearSafetyReset()) {
             trigger_safety_reset = true;
+            reset_stamped_yaw_clock();
             std::cout << "[ROS2InputHandler] Safety reset triggered: will disable planner and return to reference motion" << std::endl;
         }
 
@@ -608,6 +618,7 @@ public:
                     }
                     auto current_facing = movement_state_buffer.GetDataWithTime().data->facing_direction;
                     planner_facing_angle_ = std::atan2(current_facing[1], current_facing[0]);
+                    reset_stamped_yaw_clock();
                     std::cout << "Safety reset: Planner kept enabled with current state" << std::endl;
                 } else {
                     // Planner was disabled, go to first motion and set initial heading and movement state
@@ -625,6 +636,7 @@ public:
                     // Ensure planner is enabled (always required in ROS2 mode)
                     planner_state.enabled = true;
                     planner_facing_angle_ = 0.0;
+                    reset_stamped_yaw_clock();
                     std::cout << "[ROS2] Planner enabled" << std::endl;
                     // Wait for planner to be initialized with timeout (5 seconds)
                     auto wait_start = std::chrono::steady_clock::now();
@@ -688,6 +700,7 @@ public:
             if (!planner_state.enabled) {
                 planner_state.enabled = true;
                 planner_facing_angle_ = 0.0;
+                reset_stamped_yaw_clock();
                 std::cout << "[ROS2] Planner enabled" << std::endl;
             }
             // Wait for planner to be initialized with timeout (5 seconds)
@@ -760,8 +773,19 @@ public:
                 double ang_vel_z = navigate_cmd_from_teleop_[2];
                 
                 // Update facing angle based on angular velocity (similar to gamepad)
-                if (std::abs(ang_vel_z) > 0.01f) {
-                    // Negative sign matches gamepad behavior (positive ang_vel_z = turn left/CCW)
+                if (stamped_ros_yaw_enabled_) {
+                    double yaw_delta = 0.0;
+                    {
+                        std::lock_guard<std::mutex> lock(control_goal_mutex_);
+                        yaw_delta = pending_stamped_ros_yaw_delta_;
+                        pending_stamped_ros_yaw_delta_ = 0.0;
+                    }
+                    planner_facing_angle_ += yaw_delta;
+                    planner_facing_angle_ = std::atan2(
+                        std::sin(planner_facing_angle_), std::cos(planner_facing_angle_));
+                } else if (std::abs(ang_vel_z) > 0.01f) {
+                    // Preserve the existing upstream behavior unless the
+                    // stamped ROS yaw adapter is explicitly enabled.
                     planner_facing_angle_ += ang_vel_z * 0.02;
                 }
                 
@@ -869,6 +893,10 @@ public:
             // Update thread-safe buffer (single source of truth for planner thread)
             MovementState mode_state(final_mode, final_movement, final_facing_direction, final_speed, final_height);
             movement_state_buffer.SetData(mode_state);
+        } else {
+            // A planner that has not initialized must not accumulate a hidden
+            // turn and apply it all at once on its first active input tick.
+            reset_stamped_yaw_clock();
         }
     }
 
@@ -885,6 +913,7 @@ public:
         last_control_goal_time_ns_.store(0);
         has_vr_3point_control_ = false;
         has_hand_joints_ = false;
+        reset_stamped_yaw_clock();
     }
 
     // Get ROS timestamp in seconds (for state logging)
@@ -897,6 +926,13 @@ public:
     }
 
 private:
+    void reset_stamped_yaw_clock() {
+        if (!stamped_ros_yaw_enabled_) return;
+        std::lock_guard<std::mutex> lock(control_goal_mutex_);
+        stamped_ros_yaw_adapter_.Reset();
+        pending_stamped_ros_yaw_delta_ = 0.0;
+    }
+
     /// Encoder mode 1 consumes live VR targets; mode 0 uses planner motion only.
     int desired_encoder_mode() const {
         return has_vr_3point_control_.load() ? 1 : 0;
@@ -918,6 +954,9 @@ private:
     std::atomic<bool> received_control_goal_{false};   ///< True once at least one message arrived.
     std::atomic<int64_t> last_control_goal_time_ns_{0}; ///< Monotonic timestamp of last message (ns).
     static constexpr double CONTROL_GOAL_TIMEOUT = 1.0; ///< Seconds before a timeout reset.
+    bool stamped_ros_yaw_enabled_ = false;             ///< Opt-in: LXZ_SONIC_ROS2_STAMPED_YAW=1.
+    sonic::Ros2StampedYawAdapter stamped_ros_yaw_adapter_;
+    double pending_stamped_ros_yaw_delta_ = 0.0;      ///< Protected by control_goal_mutex_.
     
     /// When true, use IK-processed transformation matrices for VR position;
     /// when false, use raw left_wrist / right_wrist matrices.
@@ -1277,6 +1316,14 @@ private:
                     bool prev_toggle_policy = control_goal_buffer_.toggle_policy_action;
                     control_goal_buffer_ = goal_msg;
                     control_goal_buffer_.toggle_policy_action = prev_toggle_policy || goal_msg.toggle_policy_action;
+                    if (stamped_ros_yaw_enabled_) {
+                        const double yaw_delta = stamped_ros_yaw_adapter_.Accept(
+                            goal_msg.ros_timestamp, goal_msg.navigate_cmd[2]);
+                        if (stamped_ros_yaw_adapter_.LastSampleRebased()) {
+                            pending_stamped_ros_yaw_delta_ = 0.0;
+                        }
+                        pending_stamped_ros_yaw_delta_ += yaw_delta;
+                    }
                     // locomotion_mode is a direct state value, not accumulated
                 }
                 received_control_goal_.store(true);
