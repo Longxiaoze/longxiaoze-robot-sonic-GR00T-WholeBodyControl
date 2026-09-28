@@ -13,6 +13,7 @@ from decoupled_wbc.control.robot_model.supplemental_info.g1.g1_supplemental_info
 def instantiate_g1_robot_model(
     waist_location: Literal["lower_body", "upper_body", "lower_and_upper_body"] = "lower_body",
     high_elbow_pose: bool = False,
+    model_variant: Literal["base", "d455"] = "base",
 ):
     """
     Instantiate a G1 robot model with configurable waist location and pose.
@@ -23,15 +24,24 @@ def instantiate_g1_robot_model(
                         or "lower_and_upper_body" (waist reference from arms/manipulation
                         via IK then passed to lower body policy)
         high_elbow_pose: Whether to use high elbow pose configuration for default joint positions
+        model_variant: Visual URDF to load. The default preserves the original G1 model;
+                       ``d455`` uses the separate G1-D455 visual URDF without changing
+                       joints, inertias, or collision geometry.
 
     Returns:
         RobotModel: Configured G1 robot model
     """
+    if model_variant not in ("base", "d455"):
+        raise ValueError(f"Invalid G1 model variant: {model_variant!r}. Use 'base' or 'd455'.")
+
     project_root = Path(__file__).resolve().parent.parent.parent.parent.parent
+    urdf_name = (
+        "g1_29dof_with_hand_d455.urdf" if model_variant == "d455" else "g1_29dof_with_hand.urdf"
+    )
     robot_model_config = {
         "asset_path": os.path.join(project_root, "decoupled_wbc/control/robot_model/model_data/g1"),
         "urdf_path": os.path.join(
-            project_root, "decoupled_wbc/control/robot_model/model_data/g1/g1_29dof_with_hand.urdf"
+            project_root, "decoupled_wbc/control/robot_model/model_data/g1", urdf_name
         ),
     }
     assert waist_location in [
