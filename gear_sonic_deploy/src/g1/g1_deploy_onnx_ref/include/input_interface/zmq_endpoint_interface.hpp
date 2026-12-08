@@ -130,7 +130,8 @@ public:
         const std::string& topic = "pose",
         bool use_conflate = false,
         bool verbose = false
-    ) : InputInterface(), host_(host), port_(port), topic_(topic), verbose_(verbose), is_localhost_(host == LOCALHOST) {
+    ) : InputInterface(), host_(host), port_(port), topic_(topic), verbose_(verbose),
+        is_localhost_(host == LOCALHOST || host == "127.0.0.1") {
         type_ = InputType::NETWORK;
         
         // Set terminal to non-blocking mode (same as SimpleKeyboard)
@@ -380,6 +381,7 @@ public:
             std::shared_ptr<MotionSequence> new_motion;
             int frame_offset_adjustment = 0;
             bool did_catchup = false;
+            bool live_smpl = false;
             int protocol_version_for_mode_update = -1;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
@@ -444,6 +446,7 @@ public:
                         stream_window_start_ = result.window_start;
                         frame_offset_adjustment = result.frame_offset_adjustment;
                         did_catchup = result.did_catchup_reset;
+                        live_smpl = result.live_smpl;
                         
                         if constexpr (DEBUG_LOGGING) {
                             int window_end_msg_idx = stream_window_start_ + result.frame_step * (new_motion->timesteps - 1);
@@ -464,11 +467,16 @@ public:
             // update streamed_motion_ and current_frame if we have new data
             if (new_motion) {
                 streamed_motion_ = new_motion;
+                // Keep all four genuine observations required by the low-latency SMPL
+                // encoder while skipping the older queue on an explicitly live stream.
+                constexpr int live_smpl_window = 4;
+                const int live_frame = live_smpl ? std::max(0, new_motion->timesteps - live_smpl_window) : 0;
+                int selected_frame = live_frame;
                 
                 // Handle catch-up reset: when window was reset due to large gap, start from beginning
                 if (did_catchup) {
                     std::lock_guard<std::mutex> lock(current_motion_mutex);
-                    current_frame = 0;
+                    current_frame = live_frame;
                     current_motion = streamed_motion_;  // Assign shared_ptr directly for thread safety
                     operator_state.play = true; // Auto-play when entering ZMQ mode
                     reinitialize_heading = true;
@@ -481,6 +489,7 @@ public:
                     // Normal case: Adjust current_frame to maintain global playback position after window shift
                     // current_frame represents "the next frame to be read" (not yet consumed)
                     int adjusted_frame = current_frame - frame_offset_adjustment;
+                    if (live_smpl) adjusted_frame = std::max(adjusted_frame, live_frame);
                     
                     // Validate the adjustment doesn't cause discontinuities due to clamping
                     if (adjusted_frame < 0) {
@@ -501,8 +510,16 @@ public:
                     
                     std::lock_guard<std::mutex> lock(current_motion_mutex);
                     current_frame = adjusted_frame;
+                    selected_frame = adjusted_frame;
                     current_motion = streamed_motion_;  // Assign shared_ptr directly for thread safety
                     operator_state.play = true; // Auto-play when entering ZMQ mode
+                }
+                if constexpr (DEBUG_LOGGING) {
+                    if (live_smpl) {
+                        std::cout << "[ZMQEndpointInterface] Live SMPL reference: cursor="
+                                  << stream_window_start_ + selected_frame << ", newest="
+                                  << stream_window_start_ + new_motion->timesteps - 1 << std::endl;
+                    }
                 }
                 
             }
@@ -603,6 +620,7 @@ private:
         int window_start = 0;                     ///< Global frame index of motion[0].
         int frame_offset_adjustment = 0;          ///< Subtract from current_frame for window shift.
         bool did_catchup_reset = false;            ///< True → caller should reset playback to frame 0.
+        bool live_smpl = false;                    ///< Local live stream can skip queued reference history.
         int frame_step = 1;                        ///< Detected stride between frame indices.
         int protocol_version = 0;                  ///< Protocol version from the message (1, 2, or 3).
         std::vector<double> token_data;            ///< Token data from the message.
@@ -651,6 +669,7 @@ private:
         int token_state_idx = -1;  // Protocol v4: token-only streaming
         int heading_increment_idx = -1;
         int timestamp_monotonic_idx = -1;
+        int live_smpl_idx = -1;
         // VR 3-point tracking fields (optional)
         int vr_position_idx = -1, vr_orientation_idx = -1, vr_compliance_idx = -1;
         
@@ -668,6 +687,7 @@ private:
             else if (f.name == "token_state") token_state_idx = static_cast<int>(i);
             else if (f.name == "heading_increment") heading_increment_idx = static_cast<int>(i);
             else if (f.name == "timestamp_monotonic") timestamp_monotonic_idx = static_cast<int>(i);
+            else if (f.name == "live_smpl") live_smpl_idx = static_cast<int>(i);
             // VR 3-point tracking fields
             else if (f.name == "vr_position") vr_position_idx = static_cast<int>(i);
             else if (f.name == "vr_orientation") vr_orientation_idx = static_cast<int>(i);
@@ -1715,6 +1735,11 @@ private:
         result.did_catchup_reset = merge_result.did_catchup_reset;
         result.frame_step = merge_result.frame_step;
         result.protocol_version = merge_result.protocol_version;
+        if (is_localhost_ && protocol_version == 3 && merge_result.frame_step == 1 && live_smpl_idx >= 0) {
+            const auto& live_field = buffered_header_.fields[live_smpl_idx];
+            const auto& live_buffer = buffered_buffers_[live_smpl_idx];
+            result.live_smpl = live_field.dtype == "bool" && live_buffer.size() == 1 && live_buffer[0] == 1;
+        }
         
         // Handle hand joints: set hand joint values directly from decoded data
         if (has_left_hand_joints || has_right_hand_joints) {
