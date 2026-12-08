@@ -77,6 +77,8 @@ class InterfaceManager : public InputInterface {
     ) : InputInterface(), zmq_host_(zmq_host), zmq_port_(zmq_port), zmq_topic_(zmq_topic),
         zmq_conflate_(zmq_conflate), zmq_verbose_(zmq_verbose) {
       type_ = InputType::UNKNOWN;
+      const char* integrated_pico = std::getenv("LXZ_G1_INTEGRATED_PICO_CONTROL");
+      align_after_switch_ = integrated_pico != nullptr && std::string(integrated_pico) == "1";
       buildInterfaces();
       setActiveIndex(0); // default to keyboard (index 0)
     }
@@ -207,6 +209,15 @@ class InterfaceManager : public InputInterface {
       current_->handle_input(motion_reader, current_motion, current_frame, operator_state,
                              reinitialize_heading, heading_state_buffer, has_planner, planner_state,
                              movement_state_buffer, current_motion_mutex, report_temperature);
+      if (heading_alignment_pending_) {
+        heading_alignment_pending_ = false;
+        reinitialize_heading = true;
+      }
+#if HAS_ROS2
+      if (active_ == ManagedType::ROS2 && has_planner && operator_state.start) {
+        ros2_control_established_ = true;
+      }
+#endif
     }
     
     // Override all getters to forward directly to the active interface
@@ -320,6 +331,9 @@ class InterfaceManager : public InputInterface {
 
       active_index_ = idx;
       active_ = order_[static_cast<size_t>(active_index_)];
+      // The first ROS2 selection is part of the supported startup fixture.
+      // Its native initialization already aligns the measured heading.
+      heading_alignment_pending_ = align_after_switch_ && ros2_control_established_;
 
       switch (active_) {
         case ManagedType::KEYBOARD:
@@ -376,6 +390,9 @@ class InterfaceManager : public InputInterface {
     std::vector<ManagedType> order_;         ///< Insertion-order of managed types.
     int active_index_ = 0;                   ///< Index into order_.
     ManagedType active_ = ManagedType::KEYBOARD;  ///< Currently-active type tag.
+    bool align_after_switch_ = false;
+    bool ros2_control_established_ = false;
+    bool heading_alignment_pending_ = false;
 
     // ZMQ configuration (stored for deferred construction)
     std::string zmq_host_;

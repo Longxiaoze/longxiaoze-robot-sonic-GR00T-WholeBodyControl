@@ -114,6 +114,7 @@ struct ControlGoalMsg {
     bool has_hand_joints = false;  ///< True if hand joint data is present.
     
     double ros_timestamp = 0.0;  ///< ROS time in seconds (for synchronisation with other components).
+    int align_standing_heading = 0;  ///< Simulated RPL-to-SONIC handover request.
     bool valid = false;           ///< True once the message has been successfully parsed.
 };
 
@@ -192,6 +193,8 @@ public:
         use_ik_mode_ = use_ik_mode;
         const char* yaw_mode = std::getenv("LXZ_SONIC_ROS2_STAMPED_YAW");
         stamped_ros_yaw_enabled_ = yaw_mode != nullptr && std::string(yaw_mode) == "1";
+        const char* integrated_pico = std::getenv("LXZ_G1_INTEGRATED_PICO_CONTROL");
+        integrated_heading_alignment_ = integrated_pico != nullptr && std::string(integrated_pico) == "1";
         if (stamped_ros_yaw_enabled_) {
             std::cout << "[ROS2] Stamped ROS yaw adapter enabled for navigation commands"
                       << std::endl;
@@ -349,6 +352,10 @@ public:
             base_height_command_ = control_goal_buffer_.base_height_command;
             locomotion_mode_from_teleop_ = control_goal_buffer_.locomotion_mode;
             use_teleop_navigate_cmd_ = true;
+            if (integrated_heading_alignment_) {
+                requested_heading_alignment_ = std::max(
+                    requested_heading_alignment_, control_goal_buffer_.align_standing_heading);
+            }
             
             // Handle toggle_policy_action (edge-triggered toggle between start/stop)
             if (control_goal_buffer_.toggle_policy_action) {
@@ -618,6 +625,10 @@ public:
                     }
                     auto current_facing = movement_state_buffer.GetDataWithTime().data->facing_direction;
                     planner_facing_angle_ = std::atan2(current_facing[1], current_facing[0]);
+                    if (integrated_heading_alignment_ && ros2_control_established_) {
+                        std::lock_guard<std::mutex> lock(current_motion_mutex);
+                        align_planner_reference(current_motion, current_frame);
+                    }
                     reset_stamped_yaw_clock();
                     std::cout << "Safety reset: Planner kept enabled with current state" << std::endl;
                 } else {
@@ -673,6 +684,7 @@ public:
                         operator_state.play = true;
                     }
                 }
+                ros2_control_established_ = true;
             }
         }
 
@@ -750,6 +762,19 @@ public:
             }
         }
 
+        if (planner_state.enabled && planner_state.initialized
+            && requested_heading_alignment_ > applied_heading_alignment_) {
+            std::lock_guard<std::mutex> lock(current_motion_mutex);
+            if (align_planner_reference(current_motion, current_frame)) {
+                // Keep the current planner reference facing. The normal heading reset
+                // maps that reference to the measured LowState base quaternion.
+                reset_stamped_yaw_clock();
+                reinitialize_heading = true;
+                applied_heading_alignment_ = requested_heading_alignment_;
+                std::cout << "[ROS2] Standing heading alignment request "
+                          << applied_heading_alignment_ << std::endl;
+            }
+        }
         if (planner_state.enabled && planner_state.initialized) {
             
             // Set final movement values from navigate_cmd
@@ -926,6 +951,17 @@ public:
     }
 
 private:
+    bool align_planner_reference(const std::shared_ptr<const MotionSequence>& motion, int frame) {
+        if (!motion || motion->name != "planner_motion" || motion->GetNumBodyQuaternions() == 0
+            || frame < 0 || frame >= motion->timesteps) {
+            return false;
+        }
+        const auto& q = motion->BodyQuaternions(frame)[0];
+        planner_facing_angle_ = std::atan2(2.0 * (q[0]*q[3] + q[1]*q[2]),
+                                           1.0 - 2.0 * (q[2]*q[2] + q[3]*q[3]));
+        return true;
+    }
+
     void reset_stamped_yaw_clock() {
         if (!stamped_ros_yaw_enabled_) return;
         std::lock_guard<std::mutex> lock(control_goal_mutex_);
@@ -957,6 +993,10 @@ private:
     bool stamped_ros_yaw_enabled_ = false;             ///< Opt-in: LXZ_SONIC_ROS2_STAMPED_YAW=1.
     sonic::Ros2StampedYawAdapter stamped_ros_yaw_adapter_;
     double pending_stamped_ros_yaw_delta_ = 0.0;      ///< Protected by control_goal_mutex_.
+    bool integrated_heading_alignment_ = false;
+    bool ros2_control_established_ = false;
+    int requested_heading_alignment_ = 0;
+    int applied_heading_alignment_ = 0;
     
     /// When true, use IK-processed transformation matrices for VR position;
     /// when false, use raw left_wrist / right_wrist matrices.
@@ -1023,6 +1063,15 @@ private:
             
             std::map<std::string, msgpack::object> map_data;
             deserialized.convert(map_data);
+            if (integrated_heading_alignment_) {
+                const auto alignment = map_data.find("align_standing_heading");
+                if (alignment != map_data.end()) {
+                    const double ticket = alignment->second.as<double>();
+                    if (ticket > 0.0 && ticket <= 1000000000.0 && std::floor(ticket) == ticket) {
+                        msg.align_standing_heading = static_cast<int>(ticket);
+                    }
+                }
+            }
             
             // Extract navigate_cmd (array of 3 doubles)
             if (map_data.count("navigate_cmd") && map_data["navigate_cmd"].type == msgpack::type::ARRAY) {
